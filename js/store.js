@@ -4,7 +4,9 @@
  * Не обращается к DOM, не кэширует агрегаты, не делает сетевых запросов.
  */
 import { createRecord, validate } from './model.js';
-import { loadAll, saveMonth } from './storage/local.js';
+import {
+  loadAll, saveMonth, readMonth, getLoadDiagnostics,
+} from './storage/local.js';
 
 const state = new Map();
 const listeners = new Set();
@@ -56,10 +58,32 @@ function recordsOfMonth(month) {
   return out;
 }
 
-/** Сохраняет записи месяца в storage-адаптер. */
+/**
+ * Сохраняет месяц, не теряя чужих элементов из localStorage.
+ * Чужими считаются не-объектные элементы и объекты, чей id отсутствует в state
+ * глобально. Элементы с id из state, которых нет в этом месяце, отбрасываются
+ * (перенос/удаление записи). Затем добавляются актуальные записи месяца из state.
+ * @param {string} month
+ */
 function persistMonth(month) {
   if (!month) return;
-  saveMonth(month, recordsOfMonth(month));
+  const stateRecords = recordsOfMonth(month);
+  const existing = readMonth(month);
+  const stateIds = new Set(state.keys());
+  const merged = [];
+  if (Array.isArray(existing)) {
+    for (const el of existing) {
+      if (!el || typeof el !== 'object' || Array.isArray(el)) {
+        merged.push(el);
+      } else if (typeof el.id === 'string' && stateIds.has(el.id)) {
+        continue;
+      } else {
+        merged.push(el);
+      }
+    }
+  }
+  for (const rec of stateRecords) merged.push(rec);
+  saveMonth(month, merged);
 }
 
 /** Уведомляет подписчиков об изменении состояния. */
@@ -91,20 +115,50 @@ export function subscribe(fn) {
 
 /**
  * Инициализирует состояние из storage/local.js.
+ * Загружает все записи, прошедшие migrate (включая невалидные по validate),
+ * чтобы их можно было починить через update. Записи, на которых migrate
+ * бросил ошибку, в state не попадают, но видны в getLoadDiagnostics().
  */
 export function init() {
   state.clear();
   for (const rec of loadAll()) {
-    if (rec && typeof rec.id === 'string') state.set(rec.id, rec);
+    if (rec && typeof rec.id === 'string' && rec.id.trim()) {
+      state.set(rec.id, rec);
+    }
   }
   notify();
+}
+
+/**
+ * Записи в state, не прошедшие validate (кандидаты на ремонт через update).
+ * @returns {object[]} копии невалидных записей
+ */
+export function getInvalidRecords() {
+  const out = [];
+  for (const rec of state.values()) {
+    if (!validate(rec).ok) out.push({ ...rec });
+  }
+  return out;
+}
+
+/**
+ * Счётчик невалидных записей: невалидные в state + не попавшие в state из-за
+ * ошибки migrate (диагностика loadAll).
+ * @returns {number}
+ */
+export function getInvalidRecordCount() {
+  let count = 0;
+  for (const rec of state.values()) {
+    if (!validate(rec).ok) count += 1;
+  }
+  return count + getLoadDiagnostics().length;
 }
 
 /**
  * Создаёт и сохраняет новую запись.
  * @param {'income'|'fuel'|'service'} type
  * @param {object} input
- * @returns {object}
+ * @returns {object} копия сохранённой записи
  */
 export function add(type, input) {
   const record = createRecord(type, input);
@@ -115,16 +169,17 @@ export function add(type, input) {
   state.set(record.id, record);
   persistMonth(monthOf(record.date));
   notify();
-  return record;
+  return { ...record };
 }
 
 /**
  * Обновляет существующую запись.
- * Бросает ошибку, если patch не обычный объект; если запись удалена;
- * если в patch встречаются неизвестные поля (они не записываются).
+ * Бросает ошибку, если patch не обычный объект; если запись удалена.
+ * Мусорные поля молча игнорируются. Пустой cleanPatch не меняет updatedAt.
+ * Пустая/пробельная note в patch удаляет поле note.
  * @param {string} id
  * @param {object} patch
- * @returns {object}
+ * @returns {object} копия обновлённой записи
  */
 export function update(id, patch) {
   if (!isPlainObject(patch)) {
@@ -143,12 +198,29 @@ export function update(id, patch) {
   for (const key of Object.keys(patch)) {
     if (allowed.has(key)) cleanPatch[key] = patch[key];
   }
+  if (Object.keys(cleanPatch).length === 0) {
+    return { ...existing };
+  }
   const merged = { ...existing, ...cleanPatch };
   merged.id = existing.id;
   merged.v = existing.v;
   merged.type = existing.type;
   merged.createdAt = existing.createdAt;
   merged.updatedAt = nowIso();
+
+  if ('note' in cleanPatch) {
+    const noteVal = merged.note;
+    if (noteVal == null) {
+      delete merged.note;
+    } else if (typeof noteVal !== 'string') {
+      throw new TypeError('note должен быть строкой');
+    } else {
+      const trimmed = noteVal.trim();
+      if (!trimmed) delete merged.note;
+      else merged.note = trimmed;
+    }
+  }
+
   const check = validate(merged);
   if (!check.ok) {
     throw new Error('Некорректная запись: ' + check.errors.join('; '));
@@ -163,13 +235,13 @@ export function update(id, patch) {
     persistMonth(newMonth);
   }
   notify();
-  return merged;
+  return { ...merged };
 }
 
 /**
- * Мягкое удаление записи.
+ * Мягкое удаление записи. Повторный remove идемпотентен.
  * @param {string} id
- * @returns {object}
+ * @returns {object} копия записи с deleted:true
  */
 export function remove(id) {
   const existing = state.get(id);
@@ -178,11 +250,11 @@ export function remove(id) {
   state.set(id, updated);
   persistMonth(monthOf(updated.date));
   notify();
-  return updated;
+  return { ...updated };
 }
 
 /**
- * Возвращает записи с фильтрацией.
+ * Возвращает записи с фильтрацией (копии).
  * @param {{from?: string, to?: string, type?: string, includeDeleted?: boolean}} [filter]
  * @returns {object[]}
  */
@@ -194,7 +266,7 @@ export function list(filter = {}) {
     if (type && rec.type !== type) continue;
     if (from && typeof rec.date === 'string' && rec.date < from) continue;
     if (to && typeof rec.date === 'string' && rec.date > to) continue;
-    out.push(rec);
+    out.push({ ...rec });
   }
   return out;
 }
