@@ -32,6 +32,11 @@ function isFiniteNumber(value) {
   return typeof value === 'number' && Number.isFinite(value);
 }
 
+/** Проверяет положительное целое. */
+function isPositiveInt(value) {
+  return Number.isInteger(value) && value > 0;
+}
+
 /** Проверяет дату YYYY-MM-DD без new Date("YYYY-MM-DD"). */
 function isValidDateString(value) {
   if (typeof value !== 'string') return false;
@@ -123,7 +128,7 @@ function makeUuid() {
   return `id-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-/** Нормализует необязательную заметку. */
+/** Нормализует необязательную заметку (trim, cap, пустое -> undefined). */
 function normalizeNote(value) {
   if (typeof value !== 'string') return undefined;
   const note = value.trim();
@@ -152,8 +157,8 @@ export function createRecord(type, input = {}) {
 
   const requiredField = type === 'income' ? 'amount' : 'cost';
   const requiredValue = data[requiredField];
-  if (!Number.isInteger(requiredValue)) {
-    throw new TypeError(`Поле ${requiredField} должно быть целым числом`);
+  if (!isPositiveInt(requiredValue)) {
+    throw new TypeError(`Поле ${requiredField} должно быть положительным целым числом`);
   }
 
   const createdAt =
@@ -248,8 +253,8 @@ export function validate(record) {
   }
 
   if (record.type === 'income') {
-    if (!Number.isInteger(record.amount)) {
-      errors.push('income.amount должен быть целым числом');
+    if (!isPositiveInt(record.amount)) {
+      errors.push('income.amount должен быть положительным целым числом');
     }
     if (record.orders !== undefined && !Number.isInteger(record.orders)) {
       errors.push('income.orders должен быть целым числом');
@@ -261,8 +266,8 @@ export function validate(record) {
       errors.push('income.km должен быть числом');
     }
   } else if (record.type === 'fuel') {
-    if (!Number.isInteger(record.cost)) {
-      errors.push('fuel.cost должен быть целым числом');
+    if (!isPositiveInt(record.cost)) {
+      errors.push('fuel.cost должен быть положительным целым числом');
     }
     if (record.odometer !== undefined && !Number.isInteger(record.odometer)) {
       errors.push('fuel.odometer должен быть целым числом');
@@ -274,8 +279,8 @@ export function validate(record) {
       errors.push('fuel.full должен быть boolean');
     }
   } else if (record.type === 'service') {
-    if (!Number.isInteger(record.cost)) {
-      errors.push('service.cost должен быть целым числом');
+    if (!isPositiveInt(record.cost)) {
+      errors.push('service.cost должен быть положительным целым числом');
     }
     if (record.odometer !== undefined && !Number.isInteger(record.odometer)) {
       errors.push('service.odometer должен быть целым числом');
@@ -290,6 +295,8 @@ export function validate(record) {
 
 /**
  * Приводит запись к актуальной схеме v1.
+ * Не подменяет молча невалидную дату и не создаёт id с undefined.
+ * Пустую после trim note удаляет.
  * @param {object} record
  * @returns {object}
  */
@@ -305,15 +312,29 @@ export function migrate(record) {
   if (out.deleted !== true) delete out.deleted;
 
   if (Object.prototype.hasOwnProperty.call(out, 'note')) {
-    if (typeof out.note !== 'string') delete out.note;
-    else if (out.note.length > NOTE_MAX_LENGTH) out.note = out.note.slice(0, NOTE_MAX_LENGTH);
+    if (typeof out.note !== 'string') {
+      delete out.note;
+    } else {
+      const trimmed = out.note.trim();
+      if (!trimmed) delete out.note;
+      else out.note = trimmed.slice(0, NOTE_MAX_LENGTH);
+    }
   }
 
   if (typeof out.id !== 'string' || !out.id.trim()) {
-    out.id = out.source === 'tg-import' ? makeImportId(out.type, out) : makeUuid();
+    if (out.source === 'tg-import') {
+      if (!isRecordType(out.type)) {
+        throw new TypeError('Невозможно сформировать id: невалидный type для tg-import');
+      }
+      out.id = makeImportId(out.type, out);
+    } else {
+      out.id = makeUuid();
+    }
   }
 
-  if (!isValidDateString(out.date)) out.date = formatLocalDate(new Date());
+  if (!isValidDateString(out.date)) {
+    throw new TypeError('Невалидная дата в записи: ' + String(out.date));
+  }
 
   const nowIso = toLocalIso(new Date());
   if (!isValidIsoWithTz(out.createdAt)) out.createdAt = nowIso;
