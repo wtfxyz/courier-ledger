@@ -7,6 +7,7 @@ import { STORAGE_KEY_PREFIX } from '../config.js';
 import { migrate } from '../model.js';
 
 const MONTH_RE = /^\d{4}-\d{2}$/;
+const loadDiagnostics = [];
 
 /** Проверяет формат месяца YYYY-MM. */
 function isValidMonth(month) {
@@ -27,11 +28,41 @@ function collectMonths() {
 }
 
 /**
- * Загружает все записи из localStorage, безопасно обрабатывает битый JSON
- * и прогоняет записи через migrate.
+ * Чистое чтение распарсенного массива месяца (без диагностики).
+ * Возвращает null, если ключа нет, JSON битый или значение не массив.
+ * @param {string} month
+ * @returns {any[] | null}
+ */
+export function readMonth(month) {
+  if (!isValidMonth(month)) return null;
+  const key = STORAGE_KEY_PREFIX + month;
+  const raw = localStorage.getItem(key);
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Возвращает копию списка проблемных записей, выявленных при последней loadAll.
+ * @returns {{month: string, id: string|null, error: string}[]}
+ */
+export function getLoadDiagnostics() {
+  return loadDiagnostics.map((d) => ({ ...d }));
+}
+
+/**
+ * Загружает все записи из localStorage. Битый JSON, не-массивы по ключу
+ * месяца и не-объектные элементы внутри массива фиксируются в диагностике
+ * (см. getLoadDiagnostics) и не попадают в результат. Ошибки migrate также
+ * фиксируются.
  * @returns {object[]} плоский массив записей
  */
 export function loadAll() {
+  loadDiagnostics.length = 0;
   const result = [];
   for (const month of collectMonths()) {
     const key = STORAGE_KEY_PREFIX + month;
@@ -41,15 +72,26 @@ export function loadAll() {
     try {
       parsed = JSON.parse(raw);
     } catch {
+      loadDiagnostics.push({ month, id: null, error: 'Битый JSON по ключу месяца' });
       continue;
     }
-    if (!Array.isArray(parsed)) continue;
+    if (!Array.isArray(parsed)) {
+      loadDiagnostics.push({ month, id: null, error: 'Значение ключа месяца не массив' });
+      continue;
+    }
     for (const item of parsed) {
-      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        loadDiagnostics.push({ month, id: null, error: 'Не-объектный элемент в массиве месяца' });
+        continue;
+      }
       try {
         result.push(migrate(item));
-      } catch {
-        // некорректную запись пропускаем
+      } catch (err) {
+        loadDiagnostics.push({
+          month,
+          id: typeof item.id === 'string' ? item.id : null,
+          error: err && err.message ? err.message : String(err),
+        });
       }
     }
   }
@@ -58,9 +100,7 @@ export function loadAll() {
 
 /**
  * Сохраняет записи месяца под ключом ledger:YYYY-MM.
- * Пустой массив приводит к удалению ключа.
- * Не-массив (null, undefined, объект, строка, число) приводит к ошибке
- * без изменения существующего ключа месяца.
+ * Пустой массив удаляет ключ. Не-массив приводит к ошибке без изменения ключа.
  * @param {string} month
  * @param {object[]} records
  */
