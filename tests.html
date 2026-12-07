@@ -1,0 +1,250 @@
+<!-- tests.html -->
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Assert-проверки ядра</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 16px; }
+  li[data-status="pass"] { color: #0a7a2f; }
+  li[data-status="fail"] { color: #b00020; }
+  #summary { font-weight: bold; margin-top: 12px; }
+</style>
+</head>
+<body>
+<div id="root" data-test-status="running">
+  <h1>Assert-проверки ядра</h1>
+  <ul id="results"></ul>
+  <p id="summary"></p>
+</div>
+<script type="module">
+import {
+  DEFAULT_CURRENCY, SCHEMA_VERSION, RECORD_TYPES, SOURCES, SERVICE_KINDS,
+  NOTE_MAX_LENGTH, STORAGE_KEY_PREFIX,
+} from './js/config.js';
+import { createRecord, validate, migrate } from './js/model.js';
+import { loadAll, saveMonth, listMonths } from './js/storage/local.js';
+import {
+  init as storeInit, add, update, remove, list, subscribe,
+} from './js/store.js';
+
+const root = document.getElementById('root');
+const resultsEl = document.getElementById('results');
+const summaryEl = document.getElementById('summary');
+let passCount = 0;
+let failCount = 0;
+
+function report(status, name, message) {
+  const li = document.createElement('li');
+  li.dataset.status = status;
+  const nameEl = document.createElement('span');
+  nameEl.textContent = name;
+  li.appendChild(nameEl);
+  if (message) {
+    const msgEl = document.createElement('span');
+    msgEl.textContent = ' — ' + message;
+    li.appendChild(msgEl);
+  }
+  resultsEl.appendChild(li);
+}
+function ok(name) { passCount += 1; report('pass', name); }
+function bad(name, message) { failCount += 1; report('fail', name, message); }
+function assert(cond, name) { if (cond) ok(name); else bad(name, 'assertion failed'); }
+function assertEq(actual, expected, name) {
+  if (actual === expected) ok(name);
+  else bad(name, 'ожидалось ' + JSON.stringify(expected) + ', получено ' + JSON.stringify(actual));
+}
+function assertThrows(fn, name) {
+  try { fn(); bad(name, 'ожидалась ошибка'); }
+  catch { ok(name); }
+}
+
+function clearLedgerKeys() {
+  const keys = [];
+  for (let i = 0; i < localStorage.length; i += 1) {
+    const k = localStorage.key(i);
+    if (k && k.startsWith(STORAGE_KEY_PREFIX)) keys.push(k);
+  }
+  for (const k of keys) localStorage.removeItem(k);
+}
+function snapshotLedger() {
+  const snap = new Map();
+  for (let i = 0; i < localStorage.length; i += 1) {
+    const k = localStorage.key(i);
+    if (k && k.startsWith(STORAGE_KEY_PREFIX)) snap.set(k, localStorage.getItem(k));
+  }
+  return snap;
+}
+function restoreLedger(snap) {
+  clearLedgerKeys();
+  for (const [k, v] of snap) localStorage.setItem(k, v);
+}
+
+function testConfig() {
+  assertEq(DEFAULT_CURRENCY, 'KRW', 'config: валюта KRW');
+  assertEq(SCHEMA_VERSION, 1, 'config: версия схемы 1');
+  assert(Array.isArray(RECORD_TYPES) && RECORD_TYPES.length === 3, 'config: 3 типа записей');
+  assertEq(SOURCES.length, 2, 'config: 2 источника');
+  assert(SERVICE_KINDS.includes('oil') && SERVICE_KINDS.includes('other'), 'config: виды обслуживания');
+  assertEq(NOTE_MAX_LENGTH, 80, 'config: лимит note 80');
+  assertEq(STORAGE_KEY_PREFIX, 'ledger:', 'config: префикс ledger:');
+}
+
+function testModel() {
+  const inc = createRecord('income', { date: '2026-12-07', amount: 118000, orders: 23, minutes: 420, km: 96 });
+  assertEq(inc.type, 'income', 'model: createRecord income type');
+  assertEq(inc.date, '2026-12-07', 'model: дата без сдвига пояса');
+  assertEq(inc.source, 'app', 'model: source по умолчанию app');
+  assertEq(inc.v, 1, 'model: v=1');
+  assert(!('deleted' in inc), 'model: у новой записи нет deleted');
+  assert(typeof inc.id === 'string' && inc.id.length > 0, 'model: id присутствует');
+
+  const fuel = createRecord('fuel', { date: '2026-12-07', cost: 7820, odometer: 18420, liters: 4.6, full: true });
+  assertEq(fuel.cost, 7820, 'model: fuel cost');
+  const srv = createRecord('service', { date: '2026-11-30', cost: 15000, kind: 'oil' });
+  assertEq(srv.kind, 'oil', 'model: service kind');
+
+  assertThrows(() => createRecord('income', { date: '2026-12-07' }), 'model: income без amount бросает');
+  assertThrows(() => createRecord('bad', { date: '2026-12-07', amount: 1 }), 'model: неизвестный type бросает');
+  assertThrows(() => createRecord('income', { date: '2026-13-07', amount: 1 }), 'model: неверная дата бросает');
+
+  const longNote = createRecord('income', { date: '2026-12-07', amount: 1, note: 'x'.repeat(120) });
+  assertEq(longNote.note.length, 80, 'model: note обрезается до 80');
+
+  const tgA = createRecord('income', { date: '2026-01-01', amount: 1, source: 'tg-import' });
+  const tgB = createRecord('income', { date: '2026-01-01', amount: 1, source: 'tg-import' });
+  assertEq(tgA.id, tgB.id, 'model: tg-import детерминированный id');
+  const tgId = createRecord('income', { id: 'tg-inc-1', date: '2026-01-01', amount: 1, source: 'tg-import' });
+  assertEq(tgId.id, 'tg-inc-1', 'model: tg-import сохраняет id');
+
+  const good = { id: 'x', v: 1, type: 'income', date: '2026-01-01', createdAt: '2026-01-01T10:00:00+09:00', updatedAt: '2026-01-01T10:00:00+09:00', source: 'app', amount: 1 };
+  assert(validate(good).ok, 'validate: валидная запись ok');
+  assert(!validate({ ...good, v: 2 }).ok, 'validate: неверная версия');
+  assert(!validate({ ...good, deleted: false }).ok, 'validate: deleted:false недопустим');
+  assert(!validate({ ...good, date: '2026-13-01' }).ok, 'validate: неверная дата');
+  assert(!validate({ ...good, note: 'x'.repeat(81) }).ok, 'validate: note > 80');
+  assert(!validate({ ...good, id: '' }).ok, 'validate: пустой id');
+  assert(!validate({ ...good, type: 'bad' }).ok, 'validate: неверный type');
+  const tgMin = { id: 'tg-1', v: 1, type: 'income', date: '2026-01-01', createdAt: '2026-01-01T10:00:00+09:00', updatedAt: '2026-01-01T10:00:00+09:00', source: 'tg-import', amount: 5000 };
+  assert(validate(tgMin).ok, 'validate: минимальная tg-import запись ok');
+
+  const mig = migrate({ id: 'm1', type: 'income', date: '2026-01-01', amount: 1, createdAt: '2026-01-01T10:00:00+09:00', updatedAt: '2026-01-01T10:00:00+09:00', deleted: false, v: 0 });
+  assertEq(mig.v, 1, 'migrate: v=1');
+  assert(!('deleted' in mig), 'migrate: удаляет deleted:false');
+  assertEq(mig.amount, 1, 'migrate: сохраняет amount');
+  assertEq(mig.id, 'm1', 'migrate: сохраняет id');
+}
+
+function testStorage() {
+  clearLedgerKeys();
+  const rec1 = { id: 't1', v: 1, type: 'income', date: '2099-06-01', createdAt: '2099-06-01T10:00:00+09:00', updatedAt: '2099-06-01T10:00:00+09:00', source: 'app', amount: 100 };
+  const rec2 = { ...rec1, id: 't2', date: '2099-07-01' };
+
+  saveMonth('2099-06', [rec1]);
+  assertEq(loadAll().filter((r) => r.id === 't1').length, 1, 'storage: saveMonth/loadAll');
+  assert(listMonths().includes('2099-06'), 'storage: listMonths содержит месяц');
+
+  saveMonth('2099-07', [rec2]);
+  const months = listMonths();
+  assert(months.indexOf('2099-06') < months.indexOf('2099-07'), 'storage: listMonths отсортирован');
+
+  saveMonth('2099-06', []);
+  assertEq(localStorage.getItem('ledger:2099-06'), null, 'storage: пустой массив удаляет ключ');
+
+  assertThrows(() => saveMonth('2099-07', null), 'storage: saveMonth(null) бросает');
+  assertThrows(() => saveMonth('2099-07', {}), 'storage: saveMonth(object) бросает');
+  assertThrows(() => saveMonth('2099-07', 'str'), 'storage: saveMonth(string) бросает');
+  const raw = localStorage.getItem('ledger:2099-07');
+  assert(raw && JSON.parse(raw).length === 1, 'storage: после ошибок ключ не тронут');
+  assertThrows(() => saveMonth('2099/01', []), 'storage: неверный месяц бросает');
+
+  localStorage.setItem('ledger:2099-08', '{not json');
+  assert(Array.isArray(loadAll()), 'storage: loadAll не падает на битом JSON');
+  localStorage.setItem('ledger:2099-09', '{"a":1}');
+  assert(Array.isArray(loadAll()), 'storage: loadAll не падает на не-массиве');
+  clearLedgerKeys();
+}
+
+function testStore() {
+  clearLedgerKeys();
+  storeInit();
+  assertEq(list().length, 0, 'store: init → пустой list');
+
+  const inc = add('income', { date: '2099-01-05', amount: 100, orders: 3 });
+  assert(typeof inc.id === 'string', 'store: add возвращает запись с id');
+  assertEq(inc.amount, 100, 'store: add сохраняет amount');
+  assert(!('deleted' in inc), 'store: новая запись без deleted');
+  assertEq(list().length, 1, 'store: list содержит 1 запись');
+
+  const fuel = add('fuel', { date: '2099-02-10', cost: 5000, odometer: 100 });
+  assertEq(list().length, 2, 'store: list содержит 2 записи');
+  assertThrows(() => add('income', { date: '2099-01-06' }), 'store: add без amount бросает');
+
+  const prevUpdated = inc.updatedAt;
+  const upd = update(inc.id, { amount: 150 });
+  assertEq(upd.amount, 150, 'store: update меняет amount');
+  assert(upd.updatedAt >= prevUpdated, 'store: update обновляет updatedAt');
+
+  assertThrows(() => update(inc.id, null), 'store: update(null) бросает');
+  assertThrows(() => update(inc.id, ['junk']), 'store: update(array) бросает');
+  assertThrows(() => update(inc.id, 'str'), 'store: update(string) бросает');
+
+  const upd2 = update(inc.id, { foo: 'bar', amount: 200 });
+  assert(!('foo' in upd2), 'store: update не пишет мусорные поля');
+  assertEq(upd2.amount, 200, 'store: update применяет валидное поле');
+
+  update(inc.id, { date: '2099-03-01' });
+  const janRaw = localStorage.getItem('ledger:2099-01');
+  assert(janRaw === null || !JSON.parse(janRaw).some((r) => r.id === inc.id), 'store: при переносе id отсутствует в старом месяце');
+  const marRaw = localStorage.getItem('ledger:2099-03');
+  assert(marRaw && JSON.parse(marRaw).some((r) => r.id === inc.id), 'store: при переносе id есть в новом месяце');
+
+  const rem = remove(fuel.id);
+  assertEq(rem.deleted, true, 'store: remove ставит deleted:true');
+  assert(!list().some((r) => r.id === fuel.id), 'store: list по умолчанию исключает удалённые');
+  assert(list({ includeDeleted: true }).some((r) => r.id === fuel.id), 'store: includeDeleted возвращает удалённые');
+
+  assertThrows(() => update(fuel.id, { deleted: false }), 'store: update удалённой через deleted:false бросает');
+  assertThrows(() => update(fuel.id, { cost: 6000 }), 'store: update удалённой через cost бросает');
+
+  const inc2 = add('income', { date: '2099-04-01', amount: 300 });
+  const fuel2 = add('fuel', { date: '2099-04-15', cost: 1000 });
+  const incomes = list({ type: 'income' });
+  assert(incomes.some((r) => r.id === inc2.id), 'store: list type filter income');
+  const ranged = list({ from: '2099-04-10', to: '2099-04-20' });
+  assertEq(ranged.length, 1, 'store: list from/to возвращает 1 запись');
+  assertEq(ranged[0].id, fuel2.id, 'store: list from/to — нужная запись');
+  const fromOnly = list({ from: '2099-04-10' });
+  assert(fromOnly.every((r) => r.date >= '2099-04-10'), 'store: list from только будущие');
+
+  let called = 0;
+  const unsub = subscribe(() => { called += 1; });
+  add('income', { date: '2099-05-01', amount: 50 });
+  assert(called >= 1, 'store: subscribe вызывается при add');
+  const before = called;
+  unsub();
+  add('income', { date: '2099-05-02', amount: 60 });
+  assertEq(called, before, 'store: unsubscribe прекращает вызовы');
+
+  clearLedgerKeys();
+  storeInit();
+}
+
+const snapshot = snapshotLedger();
+try {
+  clearLedgerKeys();
+  testConfig();
+  testModel();
+  testStorage();
+  testStore();
+} finally {
+  restoreLedger(snapshot);
+}
+
+summaryEl.textContent = 'PASS: ' + passCount + ', FAIL: ' + failCount;
+root.dataset.testStatus = failCount === 0 ? 'passed' : 'failed';
+</script>
+</body>
+</html>
+<!-- END OF FILE -->
